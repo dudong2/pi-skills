@@ -9,9 +9,8 @@ import {
   candidate,
   document,
   validation,
-  useEvidence,
-  nextTask,
   reusableSkill,
+  applyIndependentWorks,
 } from "./fixtures.ts";
 
 async function fixture(t: test.TestContext) {
@@ -28,7 +27,7 @@ async function ready(store: SkillStore, cwd: string) {
   const skill = await store.consider(candidate, cwd);
   await store.draft(skill.id, cwd, document);
   await store.validate(skill.id, cwd, validation, "session-1");
-  return store.recordUse(skill.id, cwd, useEvidence, nextTask());
+  return applyIndependentWorks(store, skill.id, cwd);
 }
 
 test("malformed metadata fails closed and remains byte-identical", async (t) => {
@@ -57,7 +56,7 @@ test("only validated versions are published, with no approval or extra activatio
   assert.deepEqual(await store.discoveryPaths(cwd), []);
   await store.validate(skill.id, cwd, validation, "s");
   assert.deepEqual(await store.discoveryPaths(cwd), []);
-  await store.recordUse(skill.id, cwd, useEvidence, nextTask());
+  await applyIndependentWorks(store, skill.id, cwd);
   const [file] = await store.discoveryPaths(cwd);
   const old = await fs.readFile(file, "utf8");
   await store.draft(skill.id, cwd, {
@@ -239,7 +238,7 @@ test("active and external name collisions prevent automatic publication", async 
   await store.draft(global.id, cwd, document);
   await store.validate(global.id, cwd, validation, "s");
   await assert.rejects(
-    store.recordUse(global.id, cwd, useEvidence, nextTask()),
+    applyIndependentWorks(store, global.id, cwd),
     /already uses/,
   );
 });

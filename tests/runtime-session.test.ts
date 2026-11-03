@@ -74,7 +74,20 @@ test("real Pi session entries, not model-supplied identities, govern reuse promo
     content: "Analyze a later crash using the saved procedure.",
     timestamp: Date.now(),
   });
-  await call({ action: "record_use", id, use: useEvidence });
+  await call({
+    action: "record_use",
+    id,
+    use: { ...useEvidence, workId: "release-two-crash" },
+  });
+  await assert.rejects(fs.stat(file), { code: "ENOENT" });
+  for (const workId of ["release-three-crash", "different-vendor-crash"]) {
+    manager.appendMessage({
+      role: "user",
+      content: `Analyze ${workId} using the saved procedure.`,
+      timestamp: Date.now(),
+    });
+    await call({ action: "record_use", id, use: { ...useEvidence, workId } });
+  }
   assert.ok(await fs.stat(file));
   const metadata = JSON.parse(
     await fs.readFile(path.join(temp, "skills", ".pi-skills.json"), "utf8"),

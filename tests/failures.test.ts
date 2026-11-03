@@ -9,8 +9,7 @@ import {
   candidate,
   document,
   validation,
-  useEvidence,
-  nextTask,
+  applyIndependentWorks,
   reusableSkill,
 } from "./fixtures.ts";
 
@@ -30,7 +29,7 @@ test("failed publication preserves the old file and can be retried without user 
   const skill = await store.consider(candidate, cwd);
   await store.draft(skill.id, cwd, document);
   await store.validate(skill.id, cwd, validation, "s");
-  await store.recordUse(skill.id, cwd, useEvidence, nextTask());
+  await applyIndependentWorks(store, skill.id, cwd);
   const file = store.skillPath(skill, cwd);
   const original = await fs.readFile(file, "utf8");
   await store.draft(skill.id, cwd, {
@@ -88,7 +87,7 @@ test("manually removed skills are not recreated during discovery", async (t) => 
   const skill = await store.consider(candidate, cwd);
   await store.draft(skill.id, cwd, document);
   await store.validate(skill.id, cwd, validation, "s");
-  await store.recordUse(skill.id, cwd, useEvidence, nextTask());
+  await applyIndependentWorks(store, skill.id, cwd);
   const file = store.skillPath(skill, cwd);
   await fs.unlink(file);
   assert.deepEqual(await store.discoveryPaths(cwd), []);

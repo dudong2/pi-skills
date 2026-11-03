@@ -1,5 +1,5 @@
 import type { Skill } from "./lifecycle.ts";
-import { expired, expiration, learningOf } from "./learning.ts";
+import { expired, expiration } from "./learning.ts";
 
 export function searchSkills(
   skills: Skill[],
@@ -37,7 +37,7 @@ export function searchSkills(
       (s) =>
         !expired(s, now) &&
         !["archived", "deprecated"].includes(s.status) &&
-        (!candidatesOnly || !learningOf(s).everActivated),
+        (!candidatesOnly || s.status !== "active"),
     )
     .map((skill) => {
       const latest = skill.revisions.at(-1);

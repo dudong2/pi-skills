@@ -32,6 +32,7 @@ import {
   checkTask,
   expired,
   initializeLearning,
+  inactivityTransition,
   learningOf,
   LearningSchema,
   recordApplication,
@@ -64,9 +65,15 @@ const StoredSkill = Type.Object({
   ),
   projectRoot: Type.Union([Type.String(), Type.Null()]),
   status: Type.Union(
-    ["candidate", "draft", "validated", "active", "deprecated", "archived"].map(
-      (s) => Type.Literal(s),
-    ),
+    [
+      "candidate",
+      "draft",
+      "validated",
+      "active",
+      "dormant",
+      "deprecated",
+      "archived",
+    ].map((s) => Type.Literal(s)),
   ),
   revisions: Type.Array(
     Type.Object({
@@ -196,6 +203,7 @@ function checkSkill(skill: Skill, scope: ScopeCatalog["scope"]): void {
   validTime(learning.createdAt);
   validTime(learning.captureTask.startedAt);
   if (learning.lastAppliedAt) validTime(learning.lastAppliedAt);
+  if (learning.demotedAt) validTime(learning.demotedAt);
   for (const use of learning.uses) {
     const source = skill.revisions[use.sourceRevision - 1];
     const target = skill.revisions[use.revision - 1];
@@ -870,7 +878,8 @@ export class SkillStore {
         const index = entry?.catalog.skills.findIndex((s) => s.id === id) ?? -1;
         if (!entry || index < 0)
           throw new Error("Skill not found in this project/global scope.");
-        const skill = entry.catalog.skills[index];
+        const original = entry.catalog.skills[index];
+        const skill = inactivityTransition(original, this.now()) ?? original;
         assertFresh(skill, this.now());
         await this.checkProjection(skill, project);
         await this.checkCandidateProjection(skill, project);
@@ -925,7 +934,12 @@ export class SkillStore {
           );
       }
     }
-    return activate(skill);
+    if (
+      skill.status === "active" &&
+      skill.activeRevision === skill.revisions.at(-1)?.number
+    )
+      return skill;
+    return activate(skill, this.now());
   }
 
   async validate(
@@ -962,49 +976,102 @@ export class SkillStore {
 
   async maintain(project: string): Promise<{
     deleted: string[];
+    demoted: string[];
+    archived: string[];
     protected: { id: string; reason: string }[];
   }> {
+    const now = this.now();
     const existing = await this.load(project);
     if (
       !existing.some(
         (entry) =>
           entry.needsUpgrade ||
-          entry.catalog.skills.some((skill) => expired(skill, this.now())),
+          entry.catalog.skills.some(
+            (skill) => expired(skill, now) || inactivityTransition(skill, now),
+          ),
       )
     )
-      return { deleted: [], protected: [] };
+      return { deleted: [], demoted: [], archived: [], protected: [] };
     const result = await this.mutate(
       project,
       async (scopes) => {
-        const deleted: string[] = [];
+        const deleted: string[] = [],
+          demoted: string[] = [],
+          archived: string[] = [];
         const protectedFiles: { id: string; reason: string }[] = [];
-        const files: { path: string; contents: string; mode: number }[] = [];
+        const files: {
+          path: string;
+          before: string | null;
+          after: string | null;
+          mode: number;
+        }[] = [];
         const folders: string[] = [];
         for (const entry of scopes) {
           const keep: Skill[] = [];
           for (const skill of entry.catalog.skills) {
-            if (!expired(skill, this.now())) {
+            const remove = expired(skill, now);
+            const next = inactivityTransition(skill, now);
+            if (!remove && !next) {
               keep.push(skill);
               continue;
             }
             try {
-              if ((await readText(this.skillPath(skill, project))) !== null)
+              const published = await this.checkProjection(skill, project);
+              if (!learningOf(skill).everActivated && published !== null)
                 throw new Error(
                   "A published or external SKILL.md exists; preserving it.",
                 );
-              const contents = await this.checkCandidateProjection(
+              const candidate = await this.checkCandidateProjection(
                 skill,
                 project,
               );
-              const file = this.candidatePath(skill, project);
-              if (contents !== null)
-                files.push({
-                  path: file,
-                  contents,
-                  mode: (await fs.stat(file)).mode & 0o777,
-                });
-              folders.push(path.dirname(file));
-              deleted.push(skill.id);
+              const updated = next ?? skill;
+              const changes = [
+                {
+                  path: this.skillPath(skill, project),
+                  before: published,
+                  after: remove ? null : publishedContent(updated),
+                },
+                {
+                  path: this.candidatePath(skill, project),
+                  before: candidate,
+                  after: remove ? null : renderCandidate(updated),
+                },
+              ];
+              // Finish all protection checks before changing metadata or any projection.
+              const planned = await Promise.all(
+                changes
+                  .filter((file) => file.before !== file.after)
+                  .map(async (file) => ({
+                    ...file,
+                    mode:
+                      file.before === null
+                        ? 0o600
+                        : (await fs.stat(file.path)).mode & 0o777,
+                  })),
+              );
+              files.push(...planned);
+              if (remove) {
+                deleted.push(skill.id);
+                folders.push(path.dirname(this.candidatePath(skill, project)));
+              } else {
+                keep.push(updated);
+                if (
+                  updated.events.some(
+                    (event) =>
+                      event.kind === "demote" &&
+                      !skill.events.some(
+                        (old) => old.kind === event.kind && old.at === event.at,
+                      ),
+                  )
+                )
+                  demoted.push(skill.id);
+                if (
+                  updated.status === "archived" &&
+                  skill.status !== "archived"
+                )
+                  archived.push(skill.id);
+              }
             } catch (error) {
               keep.push(skill);
               protectedFiles.push({
@@ -1015,27 +1082,37 @@ export class SkillStore {
           }
           entry.catalog.skills = keep;
         }
-        return { deleted, protected: protectedFiles, files, folders };
+        return {
+          deleted,
+          demoted,
+          archived,
+          protected: protectedFiles,
+          files,
+          folders,
+        };
       },
       async (plan) => {
-        const removed: typeof plan.files = [];
+        const applied: typeof plan.files = [];
         try {
           for (const file of plan.files) {
-            if ((await readText(file.path)) !== file.contents)
+            if ((await readText(file.path)) !== file.before)
               throw new Error(
-                "Candidate changed during expiration; preserving it.",
+                "Skill changed during retention maintenance; preserving it.",
               );
-            await fs.unlink(file.path);
-            removed.push(file);
+            if (file.after === null) await fs.unlink(file.path);
+            else await atomicWrite(file.path, file.after, file.mode);
+            applied.push(file);
           }
         } catch (error) {
           try {
-            for (const file of removed.toReversed())
-              await atomicWrite(file.path, file.contents, file.mode);
+            for (const file of applied.toReversed()) {
+              if (file.before === null) await fs.unlink(file.path);
+              else await atomicWrite(file.path, file.before, file.mode);
+            }
           } catch (rollbackError) {
             throw new AggregateError(
               [error, rollbackError],
-              "Candidate cleanup failed and deleted-file restoration could not complete.",
+              "Retention cleanup failed and projection restoration could not complete.",
             );
           }
           throw error;
@@ -1054,7 +1131,12 @@ export class SkillStore {
           throw error;
       }
     }
-    return { deleted: result.deleted, protected: result.protected };
+    return {
+      deleted: result.deleted,
+      demoted: result.demoted,
+      archived: result.archived,
+      protected: result.protected,
+    };
   }
 
   async retire(
@@ -1066,10 +1148,11 @@ export class SkillStore {
     return this.change(id, project, (skill) =>
       retire(
         status === "archived" && skill.status === "active"
-          ? retire(skill, "deprecated", reason)
+          ? retire(skill, "deprecated", reason, this.now())
           : skill,
         status,
         reason,
+        this.now(),
       ),
     );
   }

@@ -51,8 +51,25 @@ export const DocumentSchema = Type.Object(
   },
   { additionalProperties: false },
 );
+export const PromotionReviewSchema = Type.Object(
+  {
+    originWorkId: Type.String({ minLength: 1, maxLength: 200 }),
+    additionalValue: text,
+    evidenceRefs: texts,
+    comparedSkills: Type.Array(
+      Type.Object(
+        { path: text, comparison: text },
+        { additionalProperties: false },
+      ),
+      { maxItems: 30 },
+    ),
+    separateSkillReason: text,
+  },
+  { additionalProperties: false },
+);
 export const ValidationSchema = Type.Object(
   {
+    promotionReview: Type.Optional(PromotionReviewSchema),
     environment: text,
     checks: Type.Array(
       Type.Object({
@@ -76,6 +93,7 @@ export type Status =
   | "draft"
   | "validated"
   | "active"
+  | "dormant"
   | "deprecated"
   | "archived";
 export interface Revision {
@@ -137,8 +155,13 @@ export function skillId(candidate: Pick<Candidate, "name" | "scope">): string {
   return `${candidate.scope}:${candidate.name}`;
 }
 
-function event(skill: Skill, kind: string, reason: string): void {
-  skill.events.push({ at: new Date().toISOString(), kind, reason });
+function event(
+  skill: Skill,
+  kind: string,
+  reason: string,
+  now = new Date().toISOString(),
+): void {
+  skill.events.push({ at: now, kind, reason });
 }
 
 export function consider(
@@ -163,7 +186,7 @@ export function consider(
     activeRevision: null,
     events: [
       {
-        at: new Date().toISOString(),
+        at: now,
         kind: "consider",
         reason: "Evidence recorded; not yet validated or discoverable.",
       },
@@ -199,6 +222,7 @@ export function draft(
     next,
     "draft",
     "New revision requires validation; existing active revision is unchanged.",
+    now,
   );
   return next;
 }
@@ -224,7 +248,7 @@ export function validate(
   revision.validation = {
     ...validation,
     hash: revision.hash,
-    at: new Date().toISOString(),
+    at: now,
     sessionId,
     source: "model-report",
   };
@@ -233,11 +257,12 @@ export function validate(
     next,
     "validate",
     "Model-reported evidence recorded, not independently executed.",
+    now,
   );
   return next;
 }
 
-export function activate(skill: Skill): Skill {
+export function activate(skill: Skill, now = new Date().toISOString()): Skill {
   const revision = skill.revisions.at(-1);
   if (
     skill.status === "archived" ||
@@ -252,16 +277,18 @@ export function activate(skill: Skill): Skill {
   }
   if (!canPromote(skill))
     throw new Error(
-      "A successful independent reuse report is required to promote this candidate.",
+      "Three independent successful works, additional-value and duplication review, and matching validation are required to promote this candidate.",
     );
   const next = structuredClone(skill);
   learningOf(next).everActivated = true;
+  // Keep the last demotion cutoff so old applications cannot re-qualify a later demotion.
   next.status = "active";
   next.activeRevision = revision.number;
   event(
     next,
     "activate",
-    "Published this exact revision after validation and independent reuse, or as an update to a previously activated skill.",
+    "Published after matching validation, three independent works and promotion review, or as a validated update to an active skill.",
+    now,
   );
   return next;
 }
@@ -270,6 +297,7 @@ export function retire(
   skill: Skill,
   status: "deprecated" | "archived",
   reason: string,
+  now = new Date().toISOString(),
 ): Skill {
   assertSafe(reason);
   if (skill.status === "archived")
@@ -279,9 +307,8 @@ export function retire(
   const next = structuredClone(skill);
   next.status = status;
   next.activeRevision = null;
-  for (const revision of next.revisions)
-    revision.invalidatedAt = new Date().toISOString();
-  event(next, status, reason);
+  for (const revision of next.revisions) revision.invalidatedAt = now;
+  event(next, status, reason, now);
   return next;
 }
 

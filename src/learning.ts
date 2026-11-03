@@ -17,6 +17,7 @@ export const TaskSchema = Type.Object(
 export const UseSchema = Type.Object(
   {
     sourceRevision: Type.Integer({ minimum: 1 }),
+    workId: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
     reusedSteps: Type.Array(Type.Integer({ minimum: 1 }), {
       minItems: 1,
       maxItems: 30,
@@ -44,6 +45,7 @@ export const LearningSchema = Type.Object(
     captureTask: TaskSchema,
     everActivated: Type.Boolean(),
     lastAppliedAt: Type.Optional(text),
+    demotedAt: Type.Optional(text),
     uses: Type.Array(UseRecordSchema),
   },
   { additionalProperties: false },
@@ -52,6 +54,10 @@ export type TaskIdentity = Static<typeof TaskSchema>;
 export type UseEvidence = Static<typeof UseSchema>;
 export type Learning = Static<typeof LearningSchema>;
 export const CANDIDATE_LIFETIME_MS = 90 * 86_400_000;
+export const DEMOTION_MS = 90 * 86_400_000;
+export const ARCHIVE_MS = 180 * 86_400_000;
+export const DELETION_MS = 270 * 86_400_000;
+export const REQUIRED_INDEPENDENT_WORKS = 3;
 
 export function validTime(value: string): number {
   const result = Date.parse(value);
@@ -94,7 +100,7 @@ export function initializeLearning(skill: Skill, now: string): Skill {
     for (const revision of skill.revisions)
       revision.task ??= skill.learning.captureTask;
   }
-  // Existing activation/adoption history is a permanent deletion exclusion.
+  // Activation history selects staged retention; only explicit adoption is exempt.
   if (
     skill.adoption ||
     skill.status === "active" ||
@@ -107,14 +113,53 @@ export function learningOf(skill: Skill): Learning {
   if (!skill.learning) throw new Error("Learning metadata missing.");
   return skill.learning;
 }
-export function expiration(skill: Skill): string | null {
+export function inactivityAnchor(skill: Skill): number {
   const learning = learningOf(skill);
-  if (skill.adoption || learning.everActivated || skill.status === "active")
-    return null;
+  // Later publication/validation events are not actual use and must not renew legacy records.
+  const activation = skill.events.find((event) => event.kind === "activate");
+  return validTime(
+    learning.lastAppliedAt ?? activation?.at ?? learning.createdAt,
+  );
+}
+export function expiration(skill: Skill): string | null {
+  if (skill.adoption) return null;
   return new Date(
-    validTime(learning.lastAppliedAt ?? learning.createdAt) +
-      CANDIDATE_LIFETIME_MS,
+    inactivityAnchor(skill) +
+      (learningOf(skill).everActivated ? DELETION_MS : CANDIDATE_LIFETIME_MS),
   ).toISOString();
+}
+export function inactivityTransition(skill: Skill, now: string): Skill | null {
+  if (skill.adoption || !learningOf(skill).everActivated) return null;
+  const anchor = inactivityAnchor(skill);
+  const age = validTime(now) - anchor;
+  if (age < DEMOTION_MS) return null;
+  const next = structuredClone(skill);
+  const learning = learningOf(next);
+  let changed = false;
+  if (!learning.demotedAt || next.status === "active") {
+    learning.demotedAt = new Date(anchor + DEMOTION_MS).toISOString();
+    next.activeRevision = null;
+    if (!["deprecated", "archived"].includes(next.status))
+      next.status = "dormant";
+    next.events.push({
+      at: learning.demotedAt,
+      kind: "demote",
+      reason:
+        "No actual application for 90 calendar days; fresh promotion evidence is required.",
+    });
+    changed = true;
+  }
+  if (age >= ARCHIVE_MS && next.status !== "archived") {
+    next.status = "archived";
+    next.activeRevision = null;
+    next.events.push({
+      at: new Date(anchor + ARCHIVE_MS).toISOString(),
+      kind: "archive-inactive",
+      reason: "No actual application for 180 calendar days.",
+    });
+    changed = true;
+  }
+  return changed ? next : null;
 }
 export function expired(skill: Skill, now: string): boolean {
   const at = expiration(skill);
@@ -123,7 +168,7 @@ export function expired(skill: Skill, now: string): boolean {
 export function assertFresh(skill: Skill, now: string): void {
   if (expired(skill, now))
     throw new Error(
-      "Candidate expired after 90 unused calendar days; it cannot be refreshed by edits or reads.",
+      "Skill expired after its inactivity retention period; it cannot be refreshed by edits or reads.",
     );
 }
 export function canPromote(skill: Skill): boolean {
@@ -135,16 +180,44 @@ export function canPromote(skill: Skill): boolean {
   )
     return false;
   const learning = learningOf(skill);
-  return (
-    learning.everActivated ||
-    learning.uses.some(
-      (use) =>
-        use.outcome === "success" &&
-        use.hash === latest.hash &&
-        use.revision === latest.number &&
-        !sameTask(use.task, learning.captureTask),
-    )
+  // Validated updates may retain an active slot, but historical activation is not a bypass.
+  if (skill.status === "active") return true;
+  const review = latest.validation.promotionReview;
+  if (!review || skill.status === "archived" || skill.status === "deprecated")
+    return false;
+  if (
+    learning.demotedAt &&
+    validTime(latest.validation.at) < validTime(learning.demotedAt)
+  )
+    return false;
+  const normalizeWork = (id: string) =>
+    id.normalize("NFKC").trim().toLowerCase();
+  const previousWorks = new Set(
+    learning.demotedAt
+      ? learning.uses
+          .filter((use) => validTime(use.at) < validTime(learning.demotedAt!))
+          .map((use) => normalizeWork(use.workId ?? ""))
+      : [],
   );
+  const works = new Set(
+    learning.uses
+      .filter(
+        (use) =>
+          use.outcome === "success" &&
+          use.hash === latest.hash &&
+          use.revision === latest.number &&
+          use.workId?.trim() &&
+          normalizeWork(use.workId ?? "") !==
+            normalizeWork(review.originWorkId) &&
+          !previousWorks.has(normalizeWork(use.workId ?? "")) &&
+          !sameTask(use.task, learning.captureTask) &&
+          (!learning.demotedAt ||
+            (validTime(use.at) >= validTime(learning.demotedAt) &&
+              validTime(use.task.startedAt) >= validTime(learning.demotedAt))),
+      )
+      .map((use) => normalizeWork(use.workId ?? "")),
+  );
+  return works.size >= REQUIRED_INDEPENDENT_WORKS;
 }
 export function recordApplication(
   skill: Skill,
@@ -182,6 +255,11 @@ export function recordApplication(
     );
   const next = structuredClone(skill);
   const state = learningOf(next);
+  const previousWork = state.uses.find((use) => sameTask(use.task, task));
+  if (previousWork && previousWork.workId !== evidence.workId)
+    throw new Error(
+      "Follow-up reports cannot change the independent work identity.",
+    );
   const existing = state.uses.findIndex(
     (use) =>
       sameTask(use.task, task) &&
@@ -200,6 +278,10 @@ export function recordApplication(
   };
   if (existing >= 0) {
     const prior = state.uses[existing];
+    if (prior.workId !== record.workId)
+      throw new Error(
+        "Follow-up reports cannot change the independent work identity.",
+      );
     if (JSON.stringify(prior) === JSON.stringify(record)) return next;
     state.uses[existing] = record;
   } else state.uses.push(record);
@@ -222,9 +304,10 @@ export function renderCandidate(
 ): string | null {
   if (
     !revision ||
-    learningOf(skill).everActivated ||
+    skill.status === "active" ||
     skill.adoption ||
-    skill.status === "archived"
+    skill.status === "archived" ||
+    (learningOf(skill).everActivated && skill.status === "deprecated")
   )
     return null;
   return `${JSON.stringify({ managedBy: "pi-skills", generation: skill.generation, name: skill.candidate.name, revision: revision.number, hash: revision.hash, document: revision.document }, null, 2)}\n`;

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import type { SkillStore } from "../src/store.ts";
 import {
   consider,
   draft,
   validate,
   type Candidate,
+  type Skill,
   type SkillDocument,
   type Validation,
 } from "../src/lifecycle.ts";
@@ -45,6 +47,21 @@ export const document: SkillDocument = {
     "Read-only analysis; request approval before downloading private artifacts.",
 };
 export const validation: Validation = {
+  promotionReview: {
+    originWorkId: "original-crash-investigation",
+    additionalValue:
+      "Avoided mismatched build artifacts in separate release investigations.",
+    evidenceRefs: ["fixture:independent-build-investigations"],
+    comparedSkills: [
+      {
+        path: "fixture:available-skill-index",
+        comparison:
+          "No existing procedure checks vendor build identities before resolving frames.",
+      },
+    ],
+    separateSkillReason:
+      "This binary artifact workflow is distinct from generic source-level debugging guidance.",
+  },
   environment: "Local fixture binary with known debug symbols.",
   checks: [
     {
@@ -70,16 +87,38 @@ export const nextTask = (): TaskIdentity => ({
   requestId: randomUUID(),
   startedAt: new Date().toISOString(),
 });
+export async function applyIndependentWorks(
+  store: SkillStore,
+  id: string,
+  cwd: string,
+  task: (id: string) => TaskIdentity = nextTask,
+  evidence: UseEvidence = useEvidence,
+) {
+  let result: Skill | undefined;
+  for (let i = 0; i < 3; i++) {
+    const workId = `independent-${randomUUID()}`;
+    result = await store.recordUse(
+      id,
+      cwd,
+      { ...evidence, workId },
+      task(workId),
+    );
+  }
+  if (!result) throw new Error("Fixture applications missing.");
+  return result;
+}
 export function reusableSkill(project: string) {
-  const saved = validate(
+  let saved = validate(
     draft(consider(candidate, project), document),
     validation,
     "session-1",
   );
-  return recordApplication(
-    saved,
-    useEvidence,
-    nextTask(),
-    new Date().toISOString(),
-  );
+  for (let i = 0; i < 3; i++)
+    saved = recordApplication(
+      saved,
+      { ...useEvidence, workId: `release-investigation-${i}` },
+      nextTask(),
+      new Date().toISOString(),
+    );
+  return saved;
 }

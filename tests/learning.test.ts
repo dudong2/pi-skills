@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 import { SkillStore } from "../src/store.ts";
-import { document, validation } from "./fixtures.ts";
+import { document, validation, applyIndependentWorks } from "./fixtures.ts";
 
 const DAY = 86_400_000;
 const START = Date.parse("2026-01-01T00:00:00.000Z");
@@ -102,11 +102,12 @@ test("a later real application can adapt the candidate and promote only the veri
   );
   await f.store.validate(skill.id, f.cwd, validation, "session");
   assert.deepEqual(await f.store.discoveryPaths(f.cwd), []);
-  const promoted = await f.store.recordUse(
+  const promoted = await applyIndependentWorks(
+    f.store,
     skill.id,
     f.cwd,
+    f.task,
     { ...usage, adaptations: ["Matched a different vendor artifact."] },
-    second,
   );
   assert.equal(promoted.status, "active");
   assert.equal(promoted.activeRevision, 2);
@@ -129,7 +130,7 @@ test("reuse without a passing validation report is not promotion", async (t) => 
   const f = await fixture(t);
   const skill = await f.capture();
   f.advance(1);
-  await f.store.recordUse(skill.id, f.cwd, usage, f.task("second"));
+  await applyIndependentWorks(f.store, skill.id, f.cwd, f.task, usage);
   assert.deepEqual(await f.store.discoveryPaths(f.cwd), []);
   assert.equal(
     (await f.store.validate(skill.id, f.cwd, validation, "session")).status,
@@ -191,16 +192,16 @@ test("renewal starts at first actual application, not at the earlier request sta
   f.advance(170);
   assert.deepEqual((await f.store.maintain(f.cwd)).deleted, [skill.id]);
 });
-test("once promoted, even a retired skill is excluded from automatic candidate deletion", async (t) => {
+test("formerly promoted retired skills eventually expire instead of remaining forever", async (t) => {
   const f = await fixture(t);
   const skill = await f.capture();
   f.advance(1);
   await f.store.validate(skill.id, f.cwd, validation, "session");
-  await f.store.recordUse(skill.id, f.cwd, usage, f.task("second"));
+  await applyIndependentWorks(f.store, skill.id, f.cwd, f.task, usage);
   await f.store.retire(skill.id, f.cwd, "archived", "Superseded.");
   f.advance(400);
-  assert.deepEqual((await f.store.maintain(f.cwd)).deleted, []);
-  assert.equal((await f.store.get(skill.id, f.cwd)).status, "archived");
+  assert.deepEqual((await f.store.maintain(f.cwd)).deleted, [skill.id]);
+  await assert.rejects(f.store.get(skill.id, f.cwd), /not found/);
 });
 test("expiration preserves hand-edited candidate files", async (t) => {
   const f = await fixture(t);

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SkillStore } from "../src/store.ts";
-import { document, validation } from "./fixtures.ts";
+import { document, validation, applyIndependentWorks } from "./fixtures.ts";
 
 const DAY = 86_400_000;
 const START = Date.parse("2026-01-01T00:00:00Z");
@@ -106,7 +106,8 @@ test("old reuse evidence cannot promote a newly edited document until that revis
   await f.store.validate(skill.id, f.cwd, validation, "session");
   assert.deepEqual(await f.store.discoveryPaths(f.cwd), []);
   assert.equal(
-    (await f.store.recordUse(skill.id, f.cwd, use, followup)).activeRevision,
+    (await applyIndependentWorks(f.store, skill.id, f.cwd, f.task, use))
+      .activeRevision,
     2,
   );
 });
@@ -166,6 +167,14 @@ test("promotion cleanup failure does not leave an uncommitted active SKILL.md", 
   const f = await fixture(t);
   const skill = await f.capture();
   await f.store.validate(skill.id, f.cwd, validation, "session");
+  f.advance(1);
+  for (const workId of ["first-work", "second-work"])
+    await f.store.recordUse(
+      skill.id,
+      f.cwd,
+      { ...use, workId },
+      f.task(workId),
+    );
   const metadata = await fs.readFile(f.store.catalogPath(f.cwd, "project"));
   const unlink = fs.unlink;
   t.mock.method(fs, "unlink", async (...args: Parameters<typeof fs.unlink>) => {
@@ -175,7 +184,12 @@ test("promotion cleanup failure does not leave an uncommitted active SKILL.md", 
   });
   f.advance(1);
   await assert.rejects(
-    f.store.recordUse(skill.id, f.cwd, use, f.task("followup")),
+    f.store.recordUse(
+      skill.id,
+      f.cwd,
+      { ...use, workId: "third-work" },
+      f.task("third-work"),
+    ),
     /Injected candidate cleanup failure/,
   );
   await assert.rejects(fs.stat(f.store.skillPath(skill, f.cwd)), {
@@ -273,12 +287,12 @@ test("v2 adopted baselines are protected and stay discoverable without invented 
   assert.deepEqual(await f.store.discoveryPaths(f.cwd), [source]);
   assert.equal((await f.store.get(skill.id, f.cwd)).learning?.uses.length, 0);
 });
-test("v2 formerly activated data is migrated without becoming disposable", async (t) => {
+test("v2 formerly activated data migrates and follows generated skill retention", async (t) => {
   const f = await fixture(t);
   const skill = await f.capture();
   await f.store.validate(skill.id, f.cwd, validation, "session");
   f.advance(1);
-  await f.store.recordUse(skill.id, f.cwd, use, f.task("followup"));
+  await applyIndependentWorks(f.store, skill.id, f.cwd, f.task, use);
   await f.store.retire(skill.id, f.cwd, "archived", "Superseded.");
   const file = f.store.catalogPath(f.cwd, "project");
   const prior = JSON.parse(await fs.readFile(file, "utf8"));
@@ -289,10 +303,6 @@ test("v2 formerly activated data is migrated without becoming disposable", async
   }
   await fs.writeFile(file, JSON.stringify(prior));
   f.advance(500);
-  assert.deepEqual((await f.store.maintain(f.cwd)).deleted, []);
-  assert.equal(
-    (await f.store.get(skill.id, f.cwd)).learning?.everActivated,
-    true,
-  );
+  assert.deepEqual((await f.store.maintain(f.cwd)).deleted, [skill.id]);
   assert.equal(JSON.parse(await fs.readFile(file, "utf8")).version, 3);
 });

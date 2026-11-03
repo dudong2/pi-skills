@@ -8,8 +8,7 @@ import {
   candidate,
   document,
   validation,
-  useEvidence,
-  nextTask,
+  applyIndependentWorks,
 } from "./fixtures.ts";
 
 async function fixture(t: test.TestContext) {
@@ -35,12 +34,7 @@ test("verified independent reuse publishes project skills in the session cwd", a
     "native-test",
   );
   assert.equal(checked.status, "validated");
-  const promoted = await store.recordUse(
-    skill.id,
-    cwd,
-    useEvidence,
-    nextTask(),
-  );
+  const promoted = await applyIndependentWorks(store, skill.id, cwd);
   assert.equal(promoted.status, "active");
   const file = path.join(cwd, ".pi", "skills", candidate.name, "SKILL.md");
   assert.match(await fs.readFile(file, "utf8"), /pi-skills-generated:/);
@@ -51,7 +45,7 @@ test("global skills use the native agent skills directory", async (t) => {
   const skill = await store.consider({ ...candidate, scope: "global" }, cwd);
   await store.draft(skill.id, cwd, document);
   await store.validate(skill.id, cwd, validation, "native-test");
-  await store.recordUse(skill.id, cwd, useEvidence, nextTask());
+  await applyIndependentWorks(store, skill.id, cwd);
   assert.ok(
     await fs.stat(path.join(agent, "skills", candidate.name, "SKILL.md")),
   );

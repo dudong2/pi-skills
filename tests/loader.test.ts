@@ -15,8 +15,7 @@ import {
   candidate,
   document,
   validation,
-  useEvidence,
-  nextTask,
+  applyIndependentWorks,
 } from "./fixtures.ts";
 
 test("Pi's real TypeScript extension loader and skill parser accept the package", async (t) => {
@@ -62,7 +61,7 @@ test("Pi's real TypeScript extension loader and skill parser accept the package"
   const skill = await store.consider({ ...candidate, scope: "global" }, temp);
   await store.draft(skill.id, temp, document);
   await store.validate(skill.id, temp, validation, "loader-test");
-  await store.recordUse(skill.id, temp, useEvidence, nextTask());
+  await applyIndependentWorks(store, skill.id, temp);
   const [skillPath] = (await discover()).skillPaths ?? [];
   assert.ok(skillPath);
   const loaded = loadSkillsFromDir({

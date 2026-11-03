@@ -117,8 +117,14 @@ async function fixture(t: test.TestContext) {
   };
   const promote = async (id: string) => {
     await call({ action: "validate", id, validation });
-    nextRequest();
-    await call({ action: "record_use", id, use: useEvidence });
+    for (let i = 0; i < 3; i++) {
+      nextRequest();
+      await call({
+        action: "record_use",
+        id,
+        use: { ...useEvidence, workId: `independent-work-${request}` },
+      });
+    }
   };
   const recalls: BeforeAgentStartEventResult[] = [];
   const refresh = async (skills: PiSkill[] = [], prompt = "Task prompt") => {
@@ -173,6 +179,8 @@ test("headless capture stays provisional until an independent runtime request re
   );
   f.nextRequest();
   await f.call({ action: "record_use", id, use: useEvidence });
+  assert.equal((await f.store.get(id, f.cwd)).status, "validated");
+  await f.promote(id);
   assert.equal((await f.store.get(id, f.cwd)).status, "active");
   assert.equal((await f.discover()).skillPaths?.length, 1);
   assert.equal((await f.refresh())[0]?.name, candidate.name);
@@ -292,10 +300,7 @@ test("external loaded names prevent promotion, but not storing a provisional pro
   });
   await f.call({ action: "validate", id, validation });
   f.nextRequest();
-  await assert.rejects(
-    f.call({ action: "record_use", id, use: useEvidence }),
-    /already uses this name/,
-  );
+  await assert.rejects(f.promote(id), /already uses this name/);
   assert.equal((await f.store.get(id, f.cwd)).status, "validated");
 });
 test("real user identity is required, optional inspection remains available, and invalid actions fail clearly", async (t) => {
@@ -317,6 +322,47 @@ test("real user identity is required, optional inspection remains available, and
     /real user request entry/,
   );
 });
+test("retention removes dormant and deleted managed skills from stale prompt snapshots", async (t) => {
+  const f = await fixture(t);
+  const id = await f.draft();
+  await f.promote(id);
+  const snapshot = await f.refresh();
+  const file = f.store.catalogPath(f.cwd, "project");
+  const shift = async (days: number) => {
+    const data = JSON.parse(await fs.readFile(file, "utf8"));
+    const visit = (value: unknown): void => {
+      if (Array.isArray(value)) value.forEach(visit);
+      else if (value && typeof value === "object")
+        for (const [key, entry] of Object.entries(value)) {
+          if (
+            [
+              "at",
+              "startedAt",
+              "createdAt",
+              "lastAppliedAt",
+              "demotedAt",
+            ].includes(key) &&
+            typeof entry === "string"
+          )
+            (value as Record<string, unknown>)[key] = new Date(
+              Date.parse(entry) - days * 86_400_000,
+            ).toISOString();
+          else visit(entry);
+        }
+    };
+    visit(data);
+    await fs.writeFile(file, JSON.stringify(data));
+  };
+  await shift(91);
+  assert.deepEqual(await f.refresh(snapshot), []);
+  assert.equal((await f.store.get(id, f.cwd)).status, "dormant");
+  await shift(180);
+  // Discovery can delete before before_agent_start sees the original loaded list.
+  await f.discover();
+  assert.deepEqual(await f.store.list(f.cwd), []);
+  assert.deepEqual(await f.refresh(snapshot), []);
+});
+
 test("guidelines require broad capture, actual reuse, and 90-day expiry without manual approval", () => {
   const text = GUIDELINES.join("\n");
   assert.match(text, /do not ask for skill-save/i);
