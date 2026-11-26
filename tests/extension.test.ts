@@ -18,6 +18,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import piSkills, { GUIDELINES } from "../src/index.ts";
+import { learningOf } from "../src/learning.ts";
 import { SkillStore } from "../src/store.ts";
 import { candidate, document, validation, useEvidence } from "./fixtures.ts";
 
@@ -185,6 +186,79 @@ test("headless capture stays provisional until an independent runtime request re
   assert.equal((await f.discover()).skillPaths?.length, 1);
   assert.equal((await f.refresh())[0]?.name, candidate.name);
 });
+test("only confirmed manual promotion publishes a validated candidate without reuse or promotion review", async (t) => {
+  const f = await fixture(t);
+  const id = await f.draft();
+  await f.command(`promote ${id}`);
+  assert.match(f.notifications.at(-1) ?? "", /확인 대화상자/);
+
+  let confirmed = false;
+  let prompts = 0;
+  Object.assign(f.context, { hasUI: true });
+  f.context.ui.confirm = async (_title, message) => {
+    prompts++;
+    assert.ok(message.includes(`${id} (v1)`));
+    return confirmed;
+  };
+  await f.command(`promote ${id}`);
+  assert.match(f.notifications.at(-1) ?? "", /matching validation/);
+  assert.equal(prompts, 0);
+
+  const { promotionReview: _review, ...checks } = validation;
+  await f.call({ action: "validate", id, validation: checks });
+  await assert.rejects(f.call({ action: "promote", id }), /Unsupported/);
+  await f.command(`promote ${id}`);
+  assert.equal(prompts, 1);
+  assert.equal((await f.store.get(id, f.cwd)).status, "validated");
+  assert.deepEqual((await f.discover()).skillPaths, []);
+
+  confirmed = true;
+  await f.command(`promote ${id}`);
+  const active = await f.store.get(id, f.cwd);
+  assert.equal(active.status, "active");
+  assert.equal(active.activeRevision, 1);
+  assert.deepEqual(learningOf(active).uses, []);
+  assert.equal(learningOf(active).lastAppliedAt, undefined);
+  assert.match(
+    active.events.at(-1)?.reason ?? "",
+    /explicit user confirmation/,
+  );
+  assert.equal((await f.refresh())[0]?.name, candidate.name);
+  assert.match(f.notifications.at(-1) ?? "", /승격 완료/);
+
+  await f.command(`promote ${id}`);
+  assert.equal(prompts, 2);
+  assert.match(f.notifications.at(-1) ?? "", /never-promoted/);
+});
+
+test("manual promotion rejects a changed revision or an unowned conflicting file", async (t) => {
+  const f = await fixture(t);
+  const id = await f.draft();
+  await f.call({ action: "validate", id, validation });
+  Object.assign(f.context, { hasUI: true });
+  f.context.ui.confirm = async () => {
+    await f.call({
+      action: "draft",
+      id,
+      document: { ...document, description: "A revised procedure" },
+    });
+    return true;
+  };
+  await f.command(`promote ${id}`);
+  assert.match(f.notifications.at(-1) ?? "", /changed during confirmation/);
+  assert.equal((await f.store.get(id, f.cwd)).status, "draft");
+
+  await f.call({ action: "validate", id, validation });
+  const file = f.store.skillPath(await f.store.get(id, f.cwd), f.cwd);
+  f.context.ui.confirm = async () => {
+    await fs.writeFile(file, "External manual skill.");
+    return true;
+  };
+  await f.command(`promote ${id}`);
+  assert.equal((await f.store.get(id, f.cwd)).status, "validated");
+  assert.equal(await fs.readFile(file, "utf8"), "External manual skill.");
+});
+
 test("candidate search and bounded automatic recall work without exposing candidates as active skills", async (t) => {
   const f = await fixture(t);
   const id = await f.draft();
@@ -315,7 +389,7 @@ test("real user identity is required, optional inspection remains available, and
   await f.command("list");
   assert.match(f.notifications.at(-1) ?? "", /project:inspect-native-crash/);
   await f.command(`activate ${id}`);
-  assert.match(f.notifications.at(-1) ?? "", /independent reuse/);
+  assert.match(f.notifications.at(-1) ?? "", /\/skills promote <id>/);
   f.emptyBranch();
   await assert.rejects(
     f.call({ action: "draft", id, document }),

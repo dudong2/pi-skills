@@ -262,7 +262,7 @@ export function validate(
   return next;
 }
 
-export function activate(skill: Skill, now = new Date().toISOString()): Skill {
+function validatedRevision(skill: Skill): Revision {
   const revision = skill.revisions.at(-1);
   if (
     skill.status === "archived" ||
@@ -275,7 +275,31 @@ export function activate(skill: Skill, now = new Date().toISOString()): Skill {
       "The latest revision needs matching validation evidence before activation.",
     );
   }
-  if (!canPromote(skill))
+  return revision;
+}
+
+export function manualPromotionRevision(skill: Skill): Revision {
+  if (
+    skill.adoption ||
+    learningOf(skill).everActivated ||
+    !["draft", "validated"].includes(skill.status)
+  )
+    throw new Error(
+      "Manual promotion is only available for never-promoted drafts.",
+    );
+  return validatedRevision(skill);
+}
+
+export function activate(
+  skill: Skill,
+  now = new Date().toISOString(),
+  mode: "automatic" | "manual" = "automatic",
+): Skill {
+  const revision =
+    mode === "manual"
+      ? manualPromotionRevision(skill)
+      : validatedRevision(skill);
+  if (mode === "automatic" && !canPromote(skill))
     throw new Error(
       "Three independent successful works, additional-value and duplication review, and matching validation are required to promote this candidate.",
     );
@@ -287,7 +311,9 @@ export function activate(skill: Skill, now = new Date().toISOString()): Skill {
   event(
     next,
     "activate",
-    "Published after matching validation, three independent works and promotion review, or as a validated update to an active skill.",
+    mode === "manual"
+      ? "Published after explicit user confirmation and matching validation; automatic reuse and promotion review requirements were not applied."
+      : "Published after matching validation, three independent works and promotion review, or as a validated update to an active skill.",
     now,
   );
   return next;

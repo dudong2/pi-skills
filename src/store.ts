@@ -13,6 +13,7 @@ import {
   DocumentSchema,
   documentHash,
   draft,
+  manualPromotionRevision,
   Name,
   publishedContent,
   renderAdopted,
@@ -905,8 +906,9 @@ export class SkillStore {
     skill: Skill,
     scopes: ScopeCatalog[],
     externalNames: string[],
+    mode: "automatic" | "manual" = "automatic",
   ): Promise<Skill> {
-    if (!canPromote(skill)) return skill;
+    if (mode === "automatic" && !canPromote(skill)) return skill;
     const id = skill.id;
     if (
       externalNames.includes(skill.candidate.name) ||
@@ -939,7 +941,26 @@ export class SkillStore {
       skill.activeRevision === skill.revisions.at(-1)?.number
     )
       return skill;
-    return activate(skill, this.now());
+    return activate(skill, this.now(), mode);
+  }
+
+  async promoteManually(
+    reviewed: Skill,
+    project: string,
+    externalNames: string[],
+  ): Promise<Skill> {
+    const revision = manualPromotionRevision(reviewed);
+    return this.change(reviewed.id, project, (skill, scopes) => {
+      if (
+        skill.generation !== reviewed.generation ||
+        skill.status !== reviewed.status ||
+        JSON.stringify(skill.revisions.at(-1)) !== JSON.stringify(revision)
+      )
+        throw new Error(
+          "Candidate changed during confirmation; review it and try again.",
+        );
+      return this.publishIfEligible(skill, scopes, externalNames, "manual");
+    });
   }
 
   async validate(
