@@ -44,7 +44,7 @@ async function fixture(t: test.TestContext) {
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = old;
   });
-  let tool: ToolDefinition | undefined;
+  const tools = new Map<string, ToolDefinition>();
   let command: Pick<RegisteredCommand, "handler"> | undefined;
   let discovery: Discovery | undefined;
   let before: Before | undefined;
@@ -56,7 +56,7 @@ async function fixture(t: test.TestContext) {
       return () => {};
     },
     registerTool(value: ToolDefinition) {
-      tool = value;
+      tools.set(value.name, value);
     },
     registerCommand(_name: string, value: Pick<RegisteredCommand, "handler">) {
       command = value;
@@ -65,8 +65,10 @@ async function fixture(t: test.TestContext) {
       return commands;
     },
   } as unknown as ExtensionAPI);
-  assert.ok(tool && command && discovery && before);
-  const registered = { tool, command, discovery, before };
+  const tool = tools.get("skill_manage");
+  const promoteTool = tools.get("skill_promote");
+  assert.ok(tool && promoteTool && command && discovery && before);
+  const registered = { tool, promoteTool, command, discovery, before };
   const notifications: string[] = [];
   let request = 0;
   let timestamp = new Date().toISOString();
@@ -143,6 +145,14 @@ async function fixture(t: test.TestContext) {
     agent,
     context,
     call,
+    callPromote: (id: string, signal?: AbortSignal) =>
+      registered.promoteTool.execute(
+        "promote",
+        { id },
+        signal,
+        undefined,
+        context,
+      ),
     store,
     draft,
     promote,
@@ -229,6 +239,44 @@ test("only confirmed manual promotion publishes a validated candidate without re
   await f.command(`promote ${id}`);
   assert.equal(prompts, 2);
   assert.match(f.notifications.at(-1) ?? "", /never-promoted/);
+});
+
+test("skill_promote requires confirmation and cannot commit a cancelled or aborted request", async (t) => {
+  const f = await fixture(t);
+  const id = await f.draft();
+  await assert.rejects(f.callPromote(id), /확인 대화상자/);
+  Object.assign(f.context, { hasUI: true });
+  await assert.rejects(f.callPromote(id), /matching validation/);
+  const { promotionReview: _review, ...checks } = validation;
+  await f.call({ action: "validate", id, validation: checks });
+
+  f.context.ui.confirm = async () => false;
+  assert.deepEqual((await f.callPromote(id)).details, {
+    id,
+    status: "cancelled",
+  });
+  assert.deepEqual((await f.discover()).skillPaths, []);
+
+  const controller = new AbortController();
+  f.context.ui.confirm = async (_title, message, options) => {
+    assert.ok(message.includes(`${id} (v1)`));
+    assert.equal(options?.signal, controller.signal);
+    controller.abort();
+    return true;
+  };
+  await assert.rejects(f.callPromote(id, controller.signal), {
+    name: "AbortError",
+  });
+  assert.equal((await f.store.get(id, f.cwd)).status, "validated");
+
+  f.context.ui.confirm = async () => true;
+  assert.deepEqual((await f.callPromote(id)).details, {
+    id,
+    status: "promoted",
+    activeRevision: 1,
+  });
+  assert.deepEqual(learningOf(await f.store.get(id, f.cwd)).uses, []);
+  assert.equal((await f.refresh())[0]?.name, candidate.name);
 });
 
 test("manual promotion rejects a changed revision or an unowned conflicting file", async (t) => {

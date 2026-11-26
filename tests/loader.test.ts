@@ -48,6 +48,7 @@ test("Pi's real TypeScript extension loader and skill parser accept the package"
   assert.equal(result.extensions.length, 1);
   const extension = result.extensions[0];
   assert.ok(extension.tools.has("skill_manage"));
+  assert.ok(extension.tools.has("skill_promote"));
   assert.ok(extension.commands.has("skills"));
   const handler = extension.handlers.get("resources_discover")?.[0];
   assert.ok(handler);

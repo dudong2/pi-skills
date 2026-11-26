@@ -58,7 +58,7 @@ export const GUIDELINES = [
   "Use capture with candidate and a complete structured document to save a candidate in one call. Record trigger, procedure and sourceRefs; inspect related skills. consider plus draft is also supported. Candidates live in readable <cwd>/.pi/skills/<name>/candidate.json or <agentDir>/skills/<name>/candidate.json and are not added to the active Pi skill index. IDs are project:<name> or global:<name>; project scope uses the session cwd, not the Git root.",
   "Draft prerequisites, steps, pitfalls, verification and approval boundaries; include user-facing routing signals in description. Perform safe checks before recording validate. Validation is an agent report bound to an exact revision, not independent execution, and initial validation alone never activates a candidate.",
   "In later independent work, apply the saved procedure and record_use with sourceRevision, a stable workId, actual reusedSteps, adaptations, outcome and evidenceRefs. Keep the same workId across all follow-up requests for the same underlying objective, even across sessions; never split work to reach promotion. Search/read is not use. Session/request identity comes from the runtime; workId is an agent-reported semantic grouping, not independently verified. Legacy reports without workId remain history but do not qualify for promotion. Automatic initial promotion requires success on three distinct non-origin works against the exact latest revision plus passing validation with promotionReview: originWorkId, concrete additionalValue over ordinary reasoning/existing guidance, evidenceRefs supporting that benefit, comparedSkills (paths and comparisons; empty only after checking the available index), and separateSkillReason explaining why updating an existing skill is insufficient. Either evidence order is supported; do not invent reports or reviews to fill quotas.",
-  "Users can explicitly confirm /skills promote <id> for a never-promoted candidate with matching passing validation. This is not a skill_manage action; do not prompt users to do it for routine promotion.",
+  "When the user explicitly asks for manual promotion, use skill_promote with the candidate ID. This requires matching passing validation and user confirmation in the UI, just like /skills promote <id>. Do not use it for routine promotion.",
   "Validated updates can replace a currently active version while the prior active version remains until validation. Historical activation alone never bypasses promotion. If an old version is unsafe, deprecate it promptly. A dormant skill requires fresh validation and three qualifying works after its latest demotion to regain active status. Failed actual applications are recorded but never qualify as promotion successes.",
   "Never-promoted candidates expire after 90 unused calendar days. Generated skills with activation history become dormant after 90 days, archived after 180 days, and are deleted after 270 days, all measured from the last actual application (or historical activation if no application was recorded), including time away. Maintenance catches up elapsed stages on the next scope access. Only actual later application renews inactivity, once per request; search, reads, edits, validation and duplicate reports do not renew it. Explicitly adopted, external and hand-edited files are protected; cleanup reports protected files and lifecycle changes without hiding failures.",
   "Use deprecate/archive with a reason for owned obsolete skills. Preserve external skills and hand edits. Hindsight via pi-memory may supply experience references but is not an approval source or authoritative active state. Do not write managed storage directly. Changes refresh the next request automatically; no manual reload is needed for skill management.",
@@ -117,6 +117,36 @@ export default function piSkills(pi: ExtensionAPI): void {
       )
       .map((c) => c.name.replace(/^skill:/, ""));
   };
+  const confirmPromotion = async (
+    id: string,
+    cwd: string,
+    ctx: Pick<ExtensionToolContext, "hasUI" | "ui">,
+    signal?: AbortSignal,
+  ) => {
+    signal?.throwIfAborted();
+    if (!ctx.hasUI)
+      throw new Error(
+        "수동 승격은 확인 대화상자를 사용할 수 있는 세션에서만 가능합니다.",
+      );
+    const reviewed = await store.get(id, cwd);
+    const revision = manualPromotionRevision(reviewed);
+    signal?.throwIfAborted();
+    const confirmed = await ctx.ui.confirm(
+      "후보 스킬을 승격할까요?",
+      `${id} (v${revision.number})\n${revision.document.description}\n검증은 통과했지만 자동 승격에 필요한 독립 재사용 3회와 승격 검토는 요구하지 않습니다. 기존 수명 정책은 그대로 적용됩니다.`,
+      signal ? { signal } : undefined,
+    );
+    signal?.throwIfAborted();
+    if (!confirmed) return null;
+    return withFileMutationQueue(store.catalogPath(cwd, "global"), async () => {
+      signal?.throwIfAborted();
+      const names = await externalNames(cwd);
+      signal?.throwIfAborted();
+      return store.promoteManually(reviewed, cwd, names);
+    });
+  };
+  const promotionMessage = (skill: Skill) =>
+    `${skill.id} (v${skill.activeRevision}) 승격 완료. 다음 요청부터 활성 스킬로 사용됩니다.`;
   pi.on("resources_discover", async (event) => {
     const cwd = await projectRoot(event.cwd);
     await store.migrateLegacy(cwd);
@@ -271,6 +301,43 @@ export default function piSkills(pi: ExtensionAPI): void {
       },
     }),
   );
+  pi.registerTool(
+    defineTool({
+      name: "skill_promote",
+      label: "Confirm manual skill promotion",
+      description:
+        "Call only when the user explicitly asks to promote a candidate. Requires passing validation of its latest revision and opens a user confirmation dialog. Bypasses automatic reuse and promotion review thresholds only after confirmation. Not for routine promotion.",
+      parameters: Type.Object(
+        {
+          id: Type.String({
+            description: "Candidate ID: project:<name> or global:<name>",
+          }),
+        },
+        { additionalProperties: false },
+      ),
+      executionMode: "sequential",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+      async execute(_callId, { id }, signal, _update, ctx) {
+        const cwd = await projectRoot(ctx.cwd);
+        const skill = await confirmPromotion(id, cwd, ctx, signal);
+        return {
+          content: [
+            {
+              type: "text",
+              text: skill ? promotionMessage(skill) : "승격을 취소했습니다.",
+            },
+          ],
+          details: skill
+            ? { id, status: "promoted", activeRevision: skill.activeRevision }
+            : { id, status: "cancelled" },
+        };
+      },
+    }),
+  );
   pi.registerCommand("skills", {
     description:
       "스킬·후보 관리: /skills list, /skills view <id>, /skills promote <id>",
@@ -282,26 +349,8 @@ export default function piSkills(pi: ExtensionAPI): void {
           .filter(Boolean);
         const cwd = await projectRoot(ctx.cwd);
         if (action === "promote" && id && !extra) {
-          if (!ctx.hasUI)
-            throw new Error(
-              "수동 승격은 확인 대화상자를 사용할 수 있는 세션에서만 가능합니다.",
-            );
-          const reviewed = await store.get(id, cwd);
-          const revision = manualPromotionRevision(reviewed);
-          const confirmed = await ctx.ui.confirm(
-            "후보 스킬을 승격할까요?",
-            `${id} (v${revision.number})\n${revision.document.description}\n검증은 통과했지만 자동 승격에 필요한 독립 재사용 3회와 승격 검토는 요구하지 않습니다. 기존 수명 정책은 그대로 적용됩니다.`,
-          );
-          if (!confirmed) return;
-          await withFileMutationQueue(
-            store.catalogPath(cwd, "global"),
-            async () =>
-              store.promoteManually(reviewed, cwd, await externalNames(cwd)),
-          );
-          ctx.ui.notify(
-            `${id} (v${revision.number}) 승격 완료. 다음 요청부터 활성 스킬로 사용됩니다.`,
-            "info",
-          );
+          const skill = await confirmPromotion(id, cwd, ctx);
+          if (skill) ctx.ui.notify(promotionMessage(skill), "info");
           return;
         }
         await store.migrateLegacy(cwd);
